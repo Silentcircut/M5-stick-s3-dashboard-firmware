@@ -1,0 +1,48 @@
+name: Build firmware
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: pip install platformio esptool
+
+      - name: Write secrets.h
+        env:
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASS: ${{ secrets.WIFI_PASS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LATITUDE: ${{ secrets.LATITUDE }}
+          LONGITUDE: ${{ secrets.LONGITUDE }}
+          TZ_RULE: ${{ secrets.TZ_RULE }}
+        run: |
+          mkdir -p include
+          printf '#pragma once\n#define WIFI_SSID "%s"\n#define WIFI_PASS "%s"\n#define GEMINI_API_KEY "%s"\n#define LATITUDE %s\n#define LONGITUDE %s\n#define TZ_RULE "%s"\n' \
+            "$WIFI_SSID" "$WIFI_PASS" "$GEMINI_API_KEY" "$LATITUDE" "$LONGITUDE" "$TZ_RULE" > include/secrets.h
+
+      - name: Build
+        run: pio run
+
+      - name: Merge into one flashable .bin
+        run: |
+          B=.pio/build/m5stick_s3
+          BOOT_APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -n 1)
+          python -m esptool --chip esp32s3 merge_bin -o $B/m5-dash-merged.bin \
+            --flash_mode dio --flash_size 8MB \
+            0x0 $B/bootloader.bin \
+            0x8000 $B/partitions.bin \
+            0xe000 "$BOOT_APP0" \
+            0x10000 $B/firmware.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-dash-firmware
+          path: .pio/build/m5stick_s3/m5-dash-merged.bin

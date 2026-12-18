@@ -1,6 +1,11 @@
 name: Build firmware
 on:
   workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -14,19 +19,6 @@ jobs:
 
       - name: Install tools
         run: pip install platformio esptool
-
-      - name: Write secrets.h
-        env:
-          WIFI_SSID: ${{ secrets.WIFI_SSID }}
-          WIFI_PASS: ${{ secrets.WIFI_PASS }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          LATITUDE: ${{ secrets.LATITUDE }}
-          LONGITUDE: ${{ secrets.LONGITUDE }}
-          TZ_RULE: ${{ secrets.TZ_RULE }}
-        run: |
-          mkdir -p include
-          printf '#pragma once\n#define WIFI_SSID "%s"\n#define WIFI_PASS "%s"\n#define GEMINI_API_KEY "%s"\n#define LATITUDE %s\n#define LONGITUDE %s\n#define TZ_RULE "%s"\n' \
-            "$WIFI_SSID" "$WIFI_PASS" "$GEMINI_API_KEY" "$LATITUDE" "$LONGITUDE" "$TZ_RULE" > include/secrets.h
 
       - name: Build
         run: pio run
@@ -46,3 +38,9 @@ jobs:
         with:
           name: m5-dash-firmware
           path: .pio/build/m5stick_s3/m5-dash-merged.bin
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: .pio/build/m5stick_s3/m5-dash-merged.bin

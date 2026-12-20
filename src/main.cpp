@@ -12,7 +12,11 @@
 #define GROQ_MODEL "openai/gpt-oss-20b"
 #define SETUP_AP_NAME "M5-Dash-Setup"
 
-struct Config { String ssid, pass, key, lat, lon; };
+struct Config {
+  String ssid, pass, key, lat, lon;
+  bool useF = false;   // false = Celsius, true = Fahrenheit
+  bool h24 = true;     // true = 24-hour clock, false = 12-hour with AM/PM
+};
 Config cfg;
 Preferences prefs;
 WebServer server(80);
@@ -27,6 +31,8 @@ void loadConfig() {
   cfg.key = prefs.getString("key", "");
   cfg.lat = prefs.getString("lat", "");
   cfg.lon = prefs.getString("lon", "");
+  cfg.useF = prefs.getBool("useF", false);
+  cfg.h24 = prefs.getBool("h24", true);
   prefs.end();
 }
 
@@ -37,6 +43,8 @@ void saveConfig() {
   prefs.putString("key", cfg.key);
   prefs.putString("lat", cfg.lat);
   prefs.putString("lon", cfg.lon);
+  prefs.putBool("useF", cfg.useF);
+  prefs.putBool("h24", cfg.h24);
   prefs.end();
 }
 
@@ -65,7 +73,7 @@ String buildPage(const String& msg) {
              "<title>M5 Dash setup</title><style>"
              "body{font-family:sans-serif;max-width:460px;margin:20px auto;padding:0 14px}"
              "label{display:block;margin-top:14px;font-weight:600}"
-             "input[type=text],input[type=password]{width:100%;padding:10px;margin-top:4px;box-sizing:border-box;font-size:16px}"
+             "input[type=text],input[type=password],select{width:100%;padding:10px;margin-top:4px;box-sizing:border-box;font-size:16px}"
              "button{margin-top:22px;padding:12px;width:100%;font-size:17px}"
              "small{color:#666;display:block;margin-top:4px}.m{background:#fdd;padding:8px;margin-top:10px}"
              "</style></head><body><h2>M5 Dash setup</h2>";
@@ -88,11 +96,23 @@ String buildPage(const String& msg) {
   if (!cfg.key.length()) h += " required";
   h += "><small>Get a free key at console.groq.com/keys</small>";
 
-  h += "<label>Latitude</label><input type=text name=lat inputmode=decimal required placeholder='43.84' value='";
+  h += "<label>Latitude</label><input type=text name=lat required placeholder='43.84' value='";
   h += htmlEsc(cfg.lat);
-  h += "'><label>Longitude</label><input type=text name=lon inputmode=decimal required placeholder='-79.50' value='";
+  h += "'><label>Longitude</label><input type=text name=lon required placeholder='-79.50' value='";
   h += htmlEsc(cfg.lon);
   h += "'><small>Right-click your spot in Google Maps and tap the two numbers. Numbers only, keep the minus sign.</small>";
+
+  h += "<label>Temperature units</label><select name=u><option value=C";
+  h += cfg.useF ? ">" : " selected>";
+  h += "Celsius</option><option value=F";
+  h += cfg.useF ? " selected>" : ">";
+  h += "Fahrenheit</option></select>";
+
+  h += "<label>Clock</label><select name=h><option value=24";
+  h += cfg.h24 ? " selected>" : ">";
+  h += "24-hour</option><option value=12";
+  h += cfg.h24 ? ">" : " selected>";
+  h += "12-hour (AM/PM)</option></select>";
 
   h += "<button type=submit>Save and restart</button></form></body></html>";
   return h;
@@ -125,6 +145,8 @@ void handleSave() {
   }
 
   cfg.ssid = ssid; cfg.pass = newPass; cfg.key = newKey; cfg.lat = lat; cfg.lon = lon;
+  cfg.useF = server.arg("u") == "F";
+  cfg.h24 = server.arg("h") != "12";
   saveConfig();
   server.send(200, "text/html", "<html><body style='font-family:sans-serif;padding:20px'><h2>Saved</h2><p>The stick is restarting. You can close this page.</p></body></html>");
   delay(1500);
@@ -152,6 +174,8 @@ void drawSetupScreen() {
 }
 
 void runSetupPortal() {
+  WiFi.mode(WIFI_OFF);
+  delay(200);
   WiFi.mode(WIFI_AP_STA);
   int n = WiFi.scanNetworks();
   scanOptions = "";
@@ -198,7 +222,12 @@ struct Weather {
 };
 Weather wx;
 String wxErr = "";
+String wifiWhy = "";
 int lastOffset = -99999;
+
+int batLevel = -1;
+bool batChg = false;
+unsigned long lastBatMs = 0;
 
 const char* PRESET_LABELS[] = { "What to wear now", "Going out tonight", "Rain/cold check", "Outdoor workout" };
 const char* PRESET_PROMPTS[] = {
@@ -228,18 +257,55 @@ const char* wmoText(int c) {
   return "Unknown";
 }
 
+float dispTemp(float c) { return cfg.useF ? c * 9.0f / 5.0f + 32.0f : c; }
+const char* unitChar() { return cfg.useF ? "F" : "C"; }
+
+void updateBattery() {
+  batLevel = M5.Power.getBatteryLevel();
+  batChg = ((int)M5.Power.isCharging() == 1);
+}
+
+String cleanText(const char* t) {
+  String o;
+  for (; *t && o.length() < 230; t++) {
+    unsigned char c = *t;
+    if (c >= 32 && c < 127) o += (char)c;
+    else if (c == '\n') o += ' ';
+  }
+  return o;
+}
+
 bool connectWifi() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_OFF);
+  delay(200);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // keeps the connection stable on an always-on device
+
+  int n = WiFi.scanNetworks();
+  bool seen = false;
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) == cfg.ssid) seen = true;
+  }
+  WiFi.scanDelete();
+
   WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
     delay(250);
   }
-  return WiFi.status() == WL_CONNECTED;
+  if (WiFi.status() == WL_CONNECTED) return true;
+
+  wl_status_t s = WiFi.status();
+  if (!seen) wifiWhy = "SSID not seen (5GHz/typo?)";
+  else if (s == WL_CONNECT_FAILED) wifiWhy = "wrong password?";
+  else wifiWhy = String("status ") + (int)s;
+  return false;
 }
 
 // ---------- Weather (Open-Meteo, no API key needed) ----------
 bool fetchWeather() {
+  lastWeatherMs = millis();
   if (WiFi.status() != WL_CONNECTED) { wxErr = "no wifi"; return false; }
 
   WiFiClientSecure client;
@@ -273,7 +339,6 @@ bool fetchWeather() {
   wx.code = doc["current"]["weather_code"] | 0;
   wx.valid = true;
   wxErr = "";
-  lastWeatherMs = millis();
 
   // The clock follows the timezone of the entered location
   int off = doc["utc_offset_seconds"] | 0;
@@ -300,16 +365,16 @@ String askAI(const String& userMsg) {
 
   String ctx;
   struct tm ti;
-  if (getLocalTime(&ti)) {
+  if (getLocalTime(&ti, 50)) {
     char buf[40];
     strftime(buf, sizeof buf, "%A %H:%M", &ti);
     ctx += String("Local time: ") + buf + ". ";
   }
   if (wx.valid) {
-    ctx += String("Weather: ") + String(wx.tempC, 1) + " C, feels like " +
-           String(wx.feelsC, 1) + " C, wind " + String(wx.windKmh, 0) +
-           " km/h, precipitation " + String(wx.precipMm, 1) + " mm, " +
-           wmoText(wx.code) + ". ";
+    ctx += String("Weather: ") + String(dispTemp(wx.tempC), 0) + " " + unitChar() +
+           ", feels like " + String(dispTemp(wx.feelsC), 0) + " " + unitChar() +
+           ", wind " + String(wx.windKmh, 0) + " km/h, precipitation " +
+           String(wx.precipMm, 1) + " mm, " + wmoText(wx.code) + ". ";
   } else {
     ctx += "Weather data is unavailable, so say that and give general advice. ";
   }
@@ -317,7 +382,9 @@ String askAI(const String& userMsg) {
     "You are a clothing advisor on a tiny 240x135 pixel screen. "
     "Based on the conditions, say exactly what to wear: top, bottom, outerwear and shoes, "
     "plus any accessory like an umbrella, hat, gloves or scarf if needed. "
-    "Reply in at most 3 short sentences, plain text only, no markdown, no lists, no emojis. " + ctx;
+    "Quote temperatures in degrees ";
+  system += cfg.useF ? "Fahrenheit. " : "Celsius. ";
+  system += "Reply in at most 3 short sentences, plain text only, no markdown, no lists, no emojis. " + ctx;
 
   JsonDocument req;
   req["model"] = GROQ_MODEL;
@@ -341,7 +408,7 @@ String askAI(const String& userMsg) {
   if (deserializeJson(doc, resp)) return "Bad response from API.";
   const char* text = doc["choices"][0]["message"]["content"];
   if (!text || strlen(text) == 0) return "Empty reply. Press A to try again.";
-  return String(text);
+  return cleanText(text);
 }
 
 // ---------- Drawing ----------
@@ -351,33 +418,42 @@ void drawDash() {
 
   struct tm ti;
   d.setTextColor(WHITE, BLACK);
-  if (getLocalTime(&ti)) {
-    char hm[8], date[24];
-    strftime(hm, sizeof hm, "%H:%M", &ti);
+  if (getLocalTime(&ti, 50)) {
+    char hm[12], date[24];
+    if (cfg.h24) {
+      snprintf(hm, sizeof hm, "%02d:%02d", ti.tm_hour, ti.tm_min);
+    } else {
+      int h = ti.tm_hour % 12;
+      if (h == 0) h = 12;
+      snprintf(hm, sizeof hm, "%2d:%02d", h, ti.tm_min);
+    }
     strftime(date, sizeof date, "%a %b %d", &ti);
     d.setTextSize(4);
     d.setCursor(6, 14);
     d.print(hm);
+    d.setTextSize(1);
+    d.setCursor(130, 38);
+    d.print(cfg.h24 ? "  " : (ti.tm_hour >= 12 ? "PM" : "AM"));
     d.setTextSize(2);
     d.setCursor(6, 54);
     d.print(date);
   } else {
     d.setTextSize(2);
     d.setCursor(6, 20);
-    d.print("Syncing time...");
+    d.print("Syncing...");
   }
 
   d.setTextColor(WHITE, BLACK);
   if (wx.valid) {
     char raw[20], pad[24];
 
-    snprintf(raw, sizeof raw, "%.0fC", wx.tempC);
+    snprintf(raw, sizeof raw, "%.0f%s", dispTemp(wx.tempC), unitChar());
     snprintf(pad, sizeof pad, "%-4s", raw);
     d.setTextSize(3);
     d.setCursor(150, 14);
     d.print(pad);
 
-    snprintf(raw, sizeof raw, "feels %.0fC", wx.feelsC);
+    snprintf(raw, sizeof raw, "feels %.0f%s", dispTemp(wx.feelsC), unitChar());
     snprintf(pad, sizeof pad, "%-12s", raw);
     d.setTextSize(1);
     d.setCursor(150, 42);
@@ -388,19 +464,36 @@ void drawDash() {
     d.setCursor(6, 76);
     d.print(pad);
   } else {
+    char pad[24];
     d.setTextSize(2);
     d.setCursor(150, 14);
     d.print("No wx");
     d.setTextSize(1);
     d.setTextColor(RED, BLACK);
+    snprintf(pad, sizeof pad, "%-14s", wxErr.length() ? wxErr.c_str() : "waiting...");
     d.setCursor(150, 42);
-    d.print(wxErr.length() ? wxErr.c_str() : "waiting...");
+    d.print(pad);
   }
 
+  // Footer: WiFi status, battery, button hints
   d.setTextSize(1);
   d.setTextColor(DARKGREY, BLACK);
   d.setCursor(6, 118);
-  d.print(WiFi.status() == WL_CONNECTED ? "WiFi OK     " : "WiFi offline");
+  d.print(WiFi.status() == WL_CONNECTED ? "WiFi OK" : "No WiFi");
+
+  char bat[16];
+  if (batLevel >= 0 && batLevel <= 100) {
+    snprintf(bat, sizeof bat, "BAT %d%%%s", batLevel, batChg ? "+" : "");
+    d.setTextColor(batChg ? GREEN : (batLevel <= 15 ? RED : DARKGREY), BLACK);
+  } else {
+    snprintf(bat, sizeof bat, " ");
+  }
+  char batPad[20];
+  snprintf(batPad, sizeof batPad, "%-9s", bat);
+  d.setCursor(60, 118);
+  d.print(batPad);
+
+  d.setTextColor(DARKGREY, BLACK);
   d.setCursor(120, 118);
   d.print("A:refresh  B:chat");
 }
@@ -434,10 +527,11 @@ void setup() {
   auto mc = M5.config();
   M5.begin(mc);
   M5.Display.setRotation(1);
-  M5.Display.setBrightness(128);
+  M5.Display.setBrightness(128);   // fixed brightness, no dimming and no sleep
   M5.BtnA.setHoldThresh(3000);
   Serial.begin(115200);
   loadConfig();
+  updateBattery();
 
   M5.Display.fillScreen(BLACK);
   M5.Display.setTextColor(WHITE, BLACK);
@@ -473,14 +567,19 @@ void setup() {
     }
   } else {
     M5.Display.fillScreen(BLACK);
+    M5.Display.setTextColor(WHITE, BLACK);
     M5.Display.setTextSize(2);
-    M5.Display.setCursor(6, 30);
+    M5.Display.setCursor(6, 20);
     M5.Display.print("WiFi failed");
     M5.Display.setTextSize(1);
-    M5.Display.setCursor(6, 70);
+    M5.Display.setTextColor(YELLOW, BLACK);
+    M5.Display.setCursor(6, 52);
+    M5.Display.print(wifiWhy);
+    M5.Display.setTextColor(DARKGREY, BLACK);
+    M5.Display.setCursor(6, 80);
     M5.Display.print("Hold A for 3 sec to open setup");
     unsigned long t1 = millis();
-    while (millis() - t1 < 6000) {
+    while (millis() - t1 < 8000) {
       M5.update();
       if (M5.BtnA.wasHold()) runSetupPortal();
       delay(10);
@@ -530,14 +629,29 @@ void loop() {
     }
   }
 
-  // Periodic refresh
+  // Battery reading every 5 seconds
+  if (millis() - lastBatMs > 5000) {
+    lastBatMs = millis();
+    updateBattery();
+  }
+
+  // Redraw the dashboard once a second
   if (screen == SCR_DASH && millis() - lastDashDraw > 1000) {
     lastDashDraw = millis();
     drawDash();
   }
-  if (millis() - lastWeatherMs > WEATHER_EVERY_MS && WiFi.status() == WL_CONNECTED) {
-    fetchWeather();
+
+  // Weather: every 15 min, or every minute while it is failing
+  unsigned long wxGap = wx.valid ? WEATHER_EVERY_MS : 60000UL;
+  if (millis() - lastWeatherMs > wxGap && WiFi.status() == WL_CONNECTED) {
+    bool ok = fetchWeather();
+    if (ok && screen == SCR_DASH) {
+      M5.Display.fillScreen(BLACK);
+      drawDash();
+    }
   }
+
+  // Reconnect if WiFi drops
   if (WiFi.status() != WL_CONNECTED) {
     static unsigned long lastRetry = 0;
     if (millis() - lastRetry > 30000) {
